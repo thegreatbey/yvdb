@@ -6,9 +6,9 @@ pub mod api;
 pub mod app_state;
 /// Environment-driven server limits and paths (`YVDB_*` variables).
 pub mod config;
-/// WAL append log and bincode snapshots for disk durability.
-pub mod persist;
 /// Hand-built pair energy terms for optional energy ranking on queries.
 pub mod energy;
+/// WAL append log and bincode snapshots for disk durability.
+pub mod persist;
 /// In-memory vector collections, IVF index, and similarity search.
 pub mod store;

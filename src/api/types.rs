@@ -1,52 +1,52 @@
-use std::collections::HashMap;//hashmap for metadata
-use serde::{Deserialize, Serialize};//serde for serialization and deserialization
-use serde_json::Value;//value for metadata
+use serde::{Deserialize, Serialize}; //serde for serialization and deserialization
+use serde_json::Value;
+use std::collections::HashMap; //hashmap for metadata //value for metadata
 
 //record carries id, vector and optional metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
-    pub id: String,//record id
-    pub vector: Vec<f32>,//vector: list of floats
+    pub id: String,       //record id
+    pub vector: Vec<f32>, //vector: list of floats
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,//metadata: optional metadata
+    pub metadata: Option<Value>, //metadata: optional metadata
 }
 
 //scored point carries id, score, energy, energy_sim, energy_meta
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoredPoint {
-    pub id: String,//record id
-    pub score: f32,//score: score of the record
+    pub id: String, //record id
+    pub score: f32, //score: score of the record
     //set when mode is energy: LOWER TOTAL ENERGY IS A BETTER MATCH
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub energy: Option<f32>,//total energy
+    pub energy: Option<f32>, //total energy
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub energy_sim: Option<f32>,//similarity energy
+    pub energy_sim: Option<f32>, //similarity energy
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub energy_meta: Option<f32>,//metadata energy (require + avoid hits)
+    pub energy_meta: Option<f32>, //metadata energy (require + avoid hits)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub energy_coherence: Option<f32>,//set coherence penalty for this picked row
+    pub energy_coherence: Option<f32>, //set coherence penalty for this picked row
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,//metadata: optional metadata
+    pub metadata: Option<Value>, //metadata: optional metadata
 }
 //error response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
-    pub code: String,//error code
-    pub message: String,//MSG
+    pub code: String,    //error code
+    pub message: String, //MSG
 }
 
 //create collection request
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateCollectionRequest {
-    pub name: String,//collection name
-    pub dimension: usize,//dimension: number of dimensions
-    pub metric: String,//metric: cosine or euclidean
+    pub name: String,     //collection name
+    pub dimension: usize, //dimension: number of dimensions
+    pub metric: String,   //metric: cosine or euclidean
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsertVectorsRequest {
-    pub collection: String,//collection name
-    pub records: Vec<Record>,//records: list of records to insert
+    pub collection: String,   //collection name
+    pub records: Vec<Record>, //records: list of records to insert
 }
 
 //default probe count when the client omits probe_buckets on the query json
@@ -99,7 +99,7 @@ pub struct EnergyRules {
 //query request
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryVectorsRequest {
-    pub collection: String,//collection name
+    pub collection: String, //collection name
     pub vector: Vec<f32>,
     pub k: usize,
     //ivf only: how many nearest centroids to search (1 = fast, 2+ = wider recall)
@@ -107,7 +107,7 @@ pub struct QueryVectorsRequest {
     pub probe_buckets: usize,
     //similarity keeps today's ranking; energy ranks by lowest hand-built energy total
     #[serde(default)]
-    pub mode: QueryMode,//query mode: similarity or energy
+    pub mode: QueryMode, //query mode: similarity or energy
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_rules: Option<EnergyRules>,
 }

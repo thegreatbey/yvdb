@@ -1,8 +1,13 @@
-# yvdb (an intro vector DB)
+# yvdb (an intro Energy-based vector DB)
+# yvdb is a vdb with **LeCun-inspired energy** ranking (`mode: "energy"`)
+
+[![Rust](https://img.shields.io/badge/Rust-1.70%2B-blue.svg)](https://www.rust-lang.org)
 [![CI](https://github.com/thegreatbey/yvdb/actions/workflows/ci.yml/badge.svg)](https://github.com/thegreatbey/yvdb/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/yvdb.svg)](https://crates.io/crates/yvdb)
 [![Docs.rs](https://docs.rs/yvdb/badge.svg)](https://docs.rs/yvdb)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](https://github.com/thegreatbey/yvdb/blob/main/LICENSE)
+
+
 
 Small, educational vector database: single-node, **in-memory store** with **disk durability**, **IVF bucket search**, and a **TOON** query response format for LLM-friendly output. yvdb is a similarity-first vector DB by default. Energy ranking is optional per query.
 
@@ -78,7 +83,7 @@ Use **two terminals** while learning: one runs the server (blocking), the other 
 **Terminal 1 — server**
 
 ```powershell
-cd C:\Users\rcabe\Coding\qdrant-exp\yvdb
+cd C:\path\here
 cargo run
 ```
 

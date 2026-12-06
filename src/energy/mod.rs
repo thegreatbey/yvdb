@@ -110,8 +110,7 @@ pub fn greedy_energy_select(
             let energy_meta = cand.energy_meta.unwrap_or(0.0);
             let coherence = marginal_coherence_energy(&cand.metadata, &selected, rules);
             let total = energy_sim + energy_meta + coherence;
-            let better = total < best_total
-                || (total == best_total && cand.id < pool[best_idx].id);
+            let better = total < best_total || (total == best_total && cand.id < pool[best_idx].id);
             if better {
                 best_total = total;
                 best_idx = idx;
@@ -209,11 +208,17 @@ fn search_subsets(
 }
 
 //pair-energy order makes the coherence column match the sequence shown to the client
-fn stamp_coherence_in_pair_order(mut items: Vec<ScoredPoint>, rules: &EnergyRules) -> Vec<ScoredPoint> {
+fn stamp_coherence_in_pair_order(
+    mut items: Vec<ScoredPoint>,
+    rules: &EnergyRules,
+) -> Vec<ScoredPoint> {
     items.sort_by(|a, b| {
         let a_pair = a.energy_sim.unwrap_or(f32::MAX) + a.energy_meta.unwrap_or(0.0);
         let b_pair = b.energy_sim.unwrap_or(f32::MAX) + b.energy_meta.unwrap_or(0.0);
-        match a_pair.partial_cmp(&b_pair).unwrap_or(std::cmp::Ordering::Equal) {
+        match a_pair
+            .partial_cmp(&b_pair)
+            .unwrap_or(std::cmp::Ordering::Equal)
+        {
             std::cmp::Ordering::Equal => a.id.cmp(&b.id),
             other => other,
         }
@@ -269,10 +274,7 @@ mod tests {
     #[test]
     fn metadata_violations_count_mismatches() {
         let rules = EnergyRules {
-            require_metadata: HashMap::from([(
-                "category".to_string(),
-                json!("sports"),
-            )]),
+            require_metadata: HashMap::from([("category".to_string(), json!("sports"))]),
             ..EnergyRules::default()
         };
         let good = Record {

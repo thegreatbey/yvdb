@@ -21,10 +21,10 @@ use tower::ServiceBuilder;
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod api;
-mod app_state;//app state for the vector database
-mod config;//configuration for the vector database
-mod energy;//energy based vector database
-mod persist;//persist the vector database to disk
+mod app_state; //app state for the vector database
+mod config; //configuration for the vector database
+mod energy; //energy based vector database
+mod persist; //persist the vector database to disk
 mod store;
 
 use crate::api::types::ErrorResponse;
@@ -397,7 +397,7 @@ mod integration_tests {
         let tmpdir = tempfile::tempdir().unwrap();
         let wal_path = tmpdir.path().join("wal.log");
 
-        let store = Arc::new(Store::new());//create store for the energy based vector database
+        let store = Arc::new(Store::new()); //create store for the energy based vector database
         let wal = Arc::new(Wal::open(&wal_path).unwrap());
         let config = Arc::new(Config {
             data_dir: tmpdir.path().to_string_lossy().to_string(),

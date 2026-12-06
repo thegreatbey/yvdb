@@ -281,8 +281,7 @@ fn scored_point_from_record(
         Metric::L2 => -l2_distance(query, &rec.vector),
     };
     if let Some(rules) = energy_rules {
-        let (energy, energy_sim, energy_meta) =
-            energy::pair_energy(query, &rec, metric, rules);
+        let (energy, energy_sim, energy_meta) = energy::pair_energy(query, &rec, metric, rules);
         ScoredPoint {
             id: rec.id,
             score,
@@ -463,11 +462,7 @@ fn closest_n_centroids(query: &[f32], cents: &[Vec<f32>], n: usize) -> Vec<usize
         .map(|(j, c)| (j, l2_distance(query, c)))
         .collect();
     by_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    by_dist
-        .into_iter()
-        .take(take_n)
-        .map(|(j, _)| j)
-        .collect()
+    by_dist.into_iter().take(take_n).map(|(j, _)| j).collect()
 }
 
 #[cfg(test)]
@@ -528,8 +523,7 @@ mod tests {
             },
         );
 
-        let (results, probes_used) =
-            store.top_k("demo", &[0.9, 0.1, 0.0], 2, 1, None).unwrap();
+        let (results, probes_used) = store.top_k("demo", &[0.9, 0.1, 0.0], 2, 1, None).unwrap();
         assert_eq!(probes_used, 0);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "a");
