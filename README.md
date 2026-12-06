@@ -13,7 +13,7 @@ Small, educational vector database: single-node, **in-memory store** with **disk
 | **In-memory store** | Fast reads/writes while the server is running (`Store` in RAM). |
 | **WAL** (`data/wal.log`) | Append-only log of inserts; replayed on startup so inserts survive restarts. |
 | **Binary snapshots** (`data/snapshots/snapshot-*.bin`) | Periodic full saves using **bincode** + a 4-byte **`TOON`** magic header for file integrity. |
-| **IVF index** | K-means centroids + buckets in `src/store/mod.rs`; queries scan the nearest bucket when the collection is large enough. |
+| **IVF index** | K-means centroids + buckets in `src/store/mod.rs` (`IVF_NUM_BUCKETS`, currently **4**); large collections search 1..N nearest buckets per query via `probe_buckets`. |
 | **REST API (Axum)** | Three flat POST routes (see below). |
 | **TOON export** | `POST /vectors/query` returns plain text using a TOON-style layout (see below). |
 
@@ -160,6 +160,8 @@ Vector length must match the collection dimension (4 here) or the server returns
 
 ### 3) Query → TOON
 
+For **`probe_buckets`** (IVF search width), see [POST `/vectors/query`](#post-vectorsquery) below.
+
 JSON:
 
 ```json
@@ -280,20 +282,45 @@ Do not send a single top-level `id` / `vector` without `collection` and `records
 
 ### POST `/vectors/query`
 
-JSON:
+Default query (omit `probe_buckets` — same as `"probe_buckets": 1`):
 
 ```json
 {"collection":"demo2","vector":[0.15,0.22,0.34,0.89],"k":3}
 ```
 
-PowerShell:
+#### `probe_buckets` (IVF search width)
+
+When a collection has **more than 32 vectors**, yvdb builds IVF with **`IVF_NUM_BUCKETS`** centroids (constant in `src/store/mod.rs`, currently **4**). Each query may open **1 through that many** nearest buckets:
+
+| `probe_buckets` | Behavior |
+|-----------------|----------|
+| `1` (default) | Fastest; search one nearest bucket. |
+| `2` … `4` | Wider recall; more vectors scored per query. |
+| `4` | Opens every IVF bucket (most work in IVF mode). |
+
+Wider search example:
+
+```json
+{"collection":"demo2","vector":[0.15,0.22,0.34,0.89],"k":3,"probe_buckets":2}
+```
+
+The allowed max **`probe_buckets`** matches **`IVF_NUM_BUCKETS`** in code (both **4** today). That limit is **not** an env variable — change `IVF_NUM_BUCKETS` in `src/store/mod.rs` (e.g. to `8`) and rebuild to get 8 buckets and a max `probe_buckets` of `8`.
+
+PowerShell (default):
 
 ```powershell
 $body = @{ collection = "demo2"; vector = @(0.15, 0.22, 0.34, 0.89); k = 3 } | ConvertTo-Json -Compress
 (Invoke-WebRequest -Uri "http://localhost:8080/vectors/query" -Method POST -ContentType "application/json" -Body $body -UseBasicParsing).Content
 ```
 
-Response (`text/plain`):
+PowerShell (two buckets):
+
+```powershell
+$body = @{ collection = "demo2"; vector = @(0.15, 0.22, 0.34, 0.89); k = 3; probe_buckets = 2 } | ConvertTo-Json -Compress
+(Invoke-WebRequest -Uri "http://localhost:8080/vectors/query" -Method POST -ContentType "application/json" -Body $body -UseBasicParsing).Content
+```
+
+Response (`text/plain`, default / one bucket):
 
 ```text
 [yvdb_query_results]
@@ -302,13 +329,31 @@ fields: id, score, metadata
 item_abc, 1.000, {"category":"sports"}
 ```
 
+When `probe_buckets` is greater than `1` **and** IVF search ran, the body includes `probes: N` before `fields:`:
+
+```text
+[yvdb_query_results]
+probes: 2
+fields: id, score, metadata
+---
+item_abc, 1.000, {"category":"sports"}
+```
+
+#### Behavior notes
+
+- **≤ 32 vectors:** flat full scan; `probe_buckets` is ignored and no `probes:` line appears.
+- **Invalid `probe_buckets`:** `0` or greater than `IVF_NUM_BUCKETS` returns `400` with `invalid probe_buckets`.
+- **Duplicates:** the same `id` in two buckets is scored once.
+- **Ties:** equal scores sort by `id` ascending (stable ordering).
+- **No auto-expand:** the server does not automatically increase `probe_buckets` when results are empty; the client must send a higher value.
+
 ### GET view routes
 
 | Path | Response |
 |------|----------|
 | `GET /` | JSON map of endpoint paths |
 | `GET /healthz` | `{"status":"ok","uptime_secs":...,"collections":[...]}` |
-| `GET /version` | `{"name":"yvdb","version":"0.1.4"}` |
+| `GET /version` | `{"name":"yvdb","version":"0.1.5"}` |
 
 PowerShell:
 
@@ -358,7 +403,7 @@ Remove-Item -Force .\data\snapshots\* -ErrorAction SilentlyContinue
 HTTP (Axum main.rs)
   → routes.rs handlers
     → Store (in-memory, src/store/mod.rs)
-         → IVF: centroids + buckets (K-means when enough vectors)
+         → IVF: IVF_NUM_BUCKETS centroids + buckets; query uses probe_buckets (1..N)
     → Wal append on insert (src/persist/wal.rs)
   → snapshot.rs: bincode + TOON header → data/snapshots/*.bin
 ```
@@ -411,5 +456,5 @@ Avoid `curl.exe -d "{\"name\":...}"` in PowerShell without `--%`; inner quotes a
 ## Notes
 
 - Educational project: not a distributed production database.
-- Old nested routes (`/collections/{name}/upsert`, etc.) and the adaptive **heartbeat** (`min_score` relaxation) were removed in v0.1.2.
-- IVF builds lazily after a collection has more than 32 vectors; smaller collections use flat search.
+- Old nested routes (`/collections/{name}/upsert`, etc.) and the adaptive **heartbeat** (`min_score` relaxation) were removed in v0.1.2. Query-side **`probe_buckets`** is the replacement idea: widen IVF search to more buckets instead of relaxing a score cutoff.
+- IVF builds lazily after a collection has more than 32 vectors with **`IVF_NUM_BUCKETS`** buckets (currently **4** in `src/store/mod.rs`); smaller collections use flat search.

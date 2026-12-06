@@ -128,8 +128,13 @@ pub async fn insert_vectors_handler(
 }
 
 //TOON: one header line for field names, then rows only (fewer tokens for LLM prompts than json)
-fn to_toon(results: &[ScoredPoint]) -> String {
-    let mut s = String::from("[yvdb_query_results]\nfields: id, score, metadata\n---\n");
+fn to_toon(results: &[ScoredPoint], probe_buckets_used: usize) -> String {
+    let mut s = String::from("[yvdb_query_results]\n");
+    //when ivf opened more than one bucket, echo probe count so callers know search width
+    if probe_buckets_used > 1 {
+        s.push_str(&format!("probes: {}\n", probe_buckets_used));
+    }
+    s.push_str("fields: id, score, metadata\n---\n");
     for p in results.iter() {
         let meta = p
             .metadata
@@ -174,9 +179,26 @@ pub async fn query_vectors_handler(
             }),
         ));
     }
-    let results = state
+    if payload.probe_buckets == 0 || payload.probe_buckets > crate::store::IVF_NUM_BUCKETS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                code: "bad_request".into(),
+                message: format!(
+                    "invalid probe_buckets; allowed 1..={}",
+                    crate::store::IVF_NUM_BUCKETS
+                ),
+            }),
+        ));
+    }
+    let (results, probe_buckets_used) = state
         .store
-        .top_k(&payload.collection, &payload.vector, payload.k)
+        .top_k(
+            &payload.collection,
+            &payload.vector,
+            payload.k,
+            payload.probe_buckets,
+        )
         .map_err(|e| {
             (
                 StatusCode::NOT_FOUND,
@@ -186,7 +208,7 @@ pub async fn query_vectors_handler(
                 }),
             )
         })?;
-    let body = to_toon(&results);
+    let body = to_toon(&results, probe_buckets_used);
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

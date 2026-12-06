@@ -37,9 +37,17 @@ pub struct InsertVectorsRequest {
     pub records: Vec<Record>,
 }
 
+//default probe count when the client omits probe_buckets on the query json
+fn default_probe_buckets() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryVectorsRequest {
     pub collection: String,
     pub vector: Vec<f32>,
     pub k: usize,
+    //ivf only: how many nearest centroids to search (1 = fast, 2+ = wider recall)
+    #[serde(default = "default_probe_buckets")]
+    pub probe_buckets: usize,
 }

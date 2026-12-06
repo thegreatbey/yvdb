@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(count, 2);
 
         //query should return at least one of the ids depending on metric default
-        let res = store.top_k("demo", &[1.0, 0.0], 1).unwrap();
+        let (res, _) = store.top_k("demo", &[1.0, 0.0], 1, 1).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].id, "id1");
     }

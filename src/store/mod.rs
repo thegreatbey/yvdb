@@ -1,4 +1,8 @@
-use std::{collections::HashMap, str::FromStr, sync::RwLock};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::RwLock,
+};
 
 use serde_json::Value;
 
@@ -31,6 +35,9 @@ impl FromStr for Metric {
         }
     }
 }
+
+//centroid count built at index time; also caps probe_buckets on queries
+pub const IVF_NUM_BUCKETS: usize = 4;
 
 //IvfIndex: centroids + bucketed records for fast approximate search
 pub struct IvfIndex {
@@ -74,7 +81,12 @@ impl Collection {
         self.ivf = None;
         //after enough vectors, build ivf once so queries scan one bucket not the whole collection
         if self.vectors.len() > 32 && self.ivf.is_none() {
-            self.ivf = Some(build_ivf(&self.ids, &self.vectors, &self.metadata, 4));
+            self.ivf = Some(build_ivf(
+                &self.ids,
+                &self.vectors,
+                &self.metadata,
+                IVF_NUM_BUCKETS,
+            ));
         }
     }
 
@@ -157,42 +169,62 @@ impl Store {
         false
     }
 
-    pub fn top_k(&self, name: &str, query: &[f32], k: usize) -> Result<Vec<ScoredPoint>, String> {
+    //returns (hits, probe_buckets_used) where 0 means flat full scan (no ivf path)
+    pub fn top_k(
+        &self,
+        name: &str,
+        query: &[f32],
+        k: usize,
+        probe_buckets: usize,
+    ) -> Result<(Vec<ScoredPoint>, usize), String> {
         let guard = self.collections.read().unwrap();
         let c = guard
             .get(name)
             .ok_or_else(|| "collection not found".to_string())?;
 
-        //ivf: nearest centroid picks one bucket so we score fewer vectors than full scan
+        //ivf: probe N nearest centroids so we score fewer vectors than a full scan
         if c.vectors.len() > 32 && c.ivf.is_some() {
             if let Some(ivf) = &c.ivf {
                 if !ivf.centroids.is_empty() {
-                    let bid = closest_centroid(query, &ivf.centroids);
-                    if let Some(bucket) = ivf.buckets.get(&bid) {
-                        let mut scored: Vec<(usize, f32, Record)> = Vec::new();
-                        for rec in bucket {
-                            let score = match c.metric {
-                                Metric::Cosine => cosine_similarity(query, &rec.vector),
-                                Metric::L2 => -l2_distance(query, &rec.vector),
-                            };
-                            scored.push((0, score, rec.clone()));
+                    let probe_n = probe_buckets
+                        .max(1)
+                        .min(ivf.centroids.len())
+                        .min(IVF_NUM_BUCKETS);
+                    let bucket_ids = closest_n_centroids(query, &ivf.centroids, probe_n);
+                    let mut scored: Vec<(f32, Record)> = Vec::new();
+                    let mut seen_ids: HashSet<String> = HashSet::new();
+                    for bid in bucket_ids {
+                        if let Some(bucket) = ivf.buckets.get(&bid) {
+                            for rec in bucket {
+                                if !seen_ids.insert(rec.id.clone()) {
+                                    continue;
+                                }
+                                let score = match c.metric {
+                                    Metric::Cosine => cosine_similarity(query, &rec.vector),
+                                    Metric::L2 => -l2_distance(query, &rec.vector),
+                                };
+                                scored.push((score, rec.clone()));
+                            }
                         }
-                        /*sort by score descending because the higher the score, the more similar the vector is to the query
-                        so we want to get the highest scoring vectors first*/
-                        scored.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        let take = k.min(scored.len());
-                        let mut results = Vec::with_capacity(take);
-                        for (_, score, rec) in scored.into_iter().take(take) {
-                            results.push(ScoredPoint {
-                                id: rec.id,
-                                score,
-                                metadata: rec.metadata,
-                            });
-                        }
-                        return Ok(results);
                     }
+                    /*sort by score descending because the higher the score, the more similar the vector is to the query
+                    so we want to get the highest scoring vectors first*/
+                    scored.sort_by(|a, b| {
+                        match b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal) {
+                            std::cmp::Ordering::Equal => a.1.id.cmp(&b.1.id),
+                            other => other,
+                        }
+                    });
+                    let take = k.min(scored.len());
+                    let mut results = Vec::with_capacity(take);
+                    for (score, rec) in scored.into_iter().take(take) {
+                        results.push(ScoredPoint {
+                            id: rec.id,
+                            score,
+                            metadata: rec.metadata,
+                        });
+                    }
+                    return Ok((results, probe_n));
                 }
             }
         }
@@ -228,7 +260,7 @@ impl Store {
                 metadata: c.metadata[idx].clone(),
             });
         }
-        Ok(results)
+        Ok((results, 0))
     }
 
     //export all collections for snapshotting
@@ -363,18 +395,23 @@ fn build_ivf(
     }
 }
 
-//find closest centroid index
-fn closest_centroid(query: &[f32], cents: &[Vec<f32>]) -> usize {
-    let mut best = 0;
-    let mut bestd = f32::MAX;
-    for (j, c) in cents.iter().enumerate() {
-        let d = l2_distance(query, c);
-        if d < bestd {
-            bestd = d;
-            best = j;
-        }
+//pick the N nearest centroid indices for ivf bucket probing (probe_buckets on the query)
+fn closest_n_centroids(query: &[f32], cents: &[Vec<f32>], n: usize) -> Vec<usize> {
+    if cents.is_empty() {
+        return vec![];
     }
-    best
+    let take_n = n.max(1).min(cents.len());
+    let mut by_dist: Vec<(usize, f32)> = cents
+        .iter()
+        .enumerate()
+        .map(|(j, c)| (j, l2_distance(query, c)))
+        .collect();
+    by_dist.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    by_dist
+        .into_iter()
+        .take(take_n)
+        .map(|(j, _)| j)
+        .collect()
 }
 
 #[cfg(test)]
@@ -435,7 +472,8 @@ mod tests {
             },
         );
 
-        let results = store.top_k("demo", &[0.9, 0.1, 0.0], 2).unwrap();
+        let (results, probes_used) = store.top_k("demo", &[0.9, 0.1, 0.0], 2, 1).unwrap();
+        assert_eq!(probes_used, 0);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "a");
         assert!(results[0].score >= results[1].score);
@@ -497,10 +535,19 @@ mod tests {
             },
         );
 
-        let results = store.top_k("demo", &[1.0, 0.0], 2).unwrap();
+        let (results, _) = store.top_k("demo", &[1.0, 0.0], 2, 1).unwrap();
         assert_eq!(results.len(), 2);
         //stable ordering on ties should use id ascending
         assert_eq!(results[0].id, "a");
         assert_eq!(results[1].id, "b");
+    }
+
+    #[test]
+    fn closest_n_centroids_orders_by_distance() {
+        let cents = vec![vec![0.0, 0.0], vec![10.0, 0.0], vec![0.0, 10.0]];
+        let ids = closest_n_centroids(&[0.1, 0.0], &cents, 2);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], 0);
+        assert_ne!(ids[0], ids[1]);
     }
 }
