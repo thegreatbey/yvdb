@@ -7,8 +7,8 @@ use axum::{
 
 use crate::{
     api::types::{
-        CreateCollectionRequest, ErrorResponse, InsertVectorsRequest, QueryVectorsRequest,
-        ScoredPoint,
+        CreateCollectionRequest, EnergyRules, ErrorResponse, InsertVectorsRequest, QueryMode,
+        QueryVectorsRequest, ScoredPoint,
     },
     app_state::AppState,
     store::Metric,
@@ -128,20 +128,40 @@ pub async fn insert_vectors_handler(
 }
 
 //TOON: one header line for field names, then rows only (fewer tokens for LLM prompts than json)
-fn to_toon(results: &[ScoredPoint], probe_buckets_used: usize) -> String {
+fn to_toon(results: &[ScoredPoint], probe_buckets_used: usize, energy_mode: bool) -> String {
     let mut s = String::from("[yvdb_query_results]\n");
+    if energy_mode {
+        s.push_str("mode: energy\n");
+    }
     //when ivf opened more than one bucket, echo probe count so callers know search width
     if probe_buckets_used > 1 {
         s.push_str(&format!("probes: {}\n", probe_buckets_used));
     }
-    s.push_str("fields: id, score, metadata\n---\n");
+    if energy_mode {
+        s.push_str(
+            "fields: id, energy, energy_sim, energy_meta, energy_coherence, score, metadata\n---\n",
+        );
+    } else {
+        s.push_str("fields: id, score, metadata\n---\n");
+    }
     for p in results.iter() {
         let meta = p
             .metadata
             .as_ref()
             .map(|v| v.to_string())
             .unwrap_or_else(|| "null".into());
-        s.push_str(&format!("{}, {:.3}, {}\n", p.id, p.score, meta));
+        if energy_mode {
+            let energy = p.energy.unwrap_or(f32::NAN);
+            let energy_sim = p.energy_sim.unwrap_or(f32::NAN);
+            let energy_meta = p.energy_meta.unwrap_or(f32::NAN);
+            let energy_coherence = p.energy_coherence.unwrap_or(f32::NAN);
+            s.push_str(&format!(
+                "{}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {}\n",
+                p.id, energy, energy_sim, energy_meta, energy_coherence, p.score, meta
+            ));
+        } else {
+            s.push_str(&format!("{}, {:.3}, {}\n", p.id, p.score, meta));
+        }
     }
     s
 }
@@ -191,6 +211,31 @@ pub async fn query_vectors_handler(
             }),
         ));
     }
+    let energy_mode = payload.mode == QueryMode::Energy;
+    let energy_rules: Option<EnergyRules> = if energy_mode {
+        let rules = payload.energy_rules.clone().unwrap_or_default();
+        if rules.penalty_per_violation < 0.0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    code: "bad_request".into(),
+                    message: "energy_rules.penalty_per_violation must be >= 0".into(),
+                }),
+            ));
+        }
+        if rules.penalty_per_coherence_violation < 0.0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    code: "bad_request".into(),
+                    message: "energy_rules.penalty_per_coherence_violation must be >= 0".into(),
+                }),
+            ));
+        }
+        Some(rules)
+    } else {
+        None
+    };
     let (results, probe_buckets_used) = state
         .store
         .top_k(
@@ -198,6 +243,7 @@ pub async fn query_vectors_handler(
             &payload.vector,
             payload.k,
             payload.probe_buckets,
+            energy_rules.as_ref(),
         )
         .map_err(|e| {
             (
@@ -208,7 +254,7 @@ pub async fn query_vectors_handler(
                 }),
             )
         })?;
-    let body = to_toon(&results, probe_buckets_used);
+    let body = to_toon(&results, probe_buckets_used, energy_mode);
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

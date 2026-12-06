@@ -21,9 +21,10 @@ use tower::ServiceBuilder;
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod api;
-mod app_state;
-mod config;
-mod persist;
+mod app_state;//app state for the vector database
+mod config;//configuration for the vector database
+mod energy;//energy based vector database
+mod persist;//persist the vector database to disk
 mod store;
 
 use crate::api::types::ErrorResponse;
@@ -388,5 +389,93 @@ mod integration_tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("a"));
         assert!(text.starts_with("[yvdb_query_results]"));
+    }
+    //energy query returns energy TOON fields
+    #[tokio::test]
+    async fn energy_query_returns_energy_toon_fields() {
+        //isolated data dir and wal path under temp dir
+        let tmpdir = tempfile::tempdir().unwrap();
+        let wal_path = tmpdir.path().join("wal.log");
+
+        let store = Arc::new(Store::new());//create store for the energy based vector database
+        let wal = Arc::new(Wal::open(&wal_path).unwrap());
+        let config = Arc::new(Config {
+            data_dir: tmpdir.path().to_string_lossy().to_string(),
+            max_dimension: 8,
+            max_batch: 100,
+            max_k: 10,
+            snapshot_interval_secs: 60,
+            snapshot_retention: 3,
+            wal_rotate_max_bytes: 0,
+            request_timeout_ms: 2000,
+            max_request_bytes: 1_048_576,
+            snapshot_on_shutdown: false,
+            bind_addr: "127.0.0.1:8080".to_string(),
+        });
+
+        let state = AppState {
+            store,
+            wal,
+            config,
+            start_time: std::time::Instant::now(),
+        };
+        //create router for the energy based vector database
+        let app = Router::new()
+            .route("/collection/create", post(create_collection_handler))
+            .route("/vectors/insert", post(insert_vectors_handler))
+            .route("/vectors/query", post(query_vectors_handler))
+            .with_state(state);
+
+        //create collection request
+        let create_body = serde_json::json!({
+            "name": "demo",
+            "dimension": 2,
+            "metric": "cosine"
+        })
+        .to_string();
+        let req = Request::post("/collection/create")
+            .header("content-type", "application/json")
+            .body(Body::from(create_body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let insert_body = serde_json::json!({
+            "collection": "demo",
+            "records": [
+                {"id": "a", "vector": [1.0, 0.0], "metadata": {"category":"sports"}}
+            ]
+        })
+        .to_string();
+        let req = Request::post("/vectors/insert")
+            .header("content-type", "application/json")
+            .body(Body::from(insert_body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let query_body = serde_json::json!({
+            "collection": "demo",
+            "vector": [1.0, 0.0],
+            "k": 1,
+            "mode": "energy",
+            "energy_rules": {
+                "require_metadata": { "category": "sports" },
+                "penalty_per_violation": 5.0
+            }
+        })
+        .to_string();
+        let req = Request::post("/vectors/query")
+            .header("content-type", "application/json")
+            .body(Body::from(query_body))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("mode: energy"));
+        assert!(text.contains(
+            "fields: id, energy, energy_sim, energy_meta, energy_coherence, score, metadata"
+        ));
     }
 }

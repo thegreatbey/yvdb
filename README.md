@@ -4,7 +4,7 @@
 [![Docs.rs](https://docs.rs/yvdb/badge.svg)](https://docs.rs/yvdb)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](https://github.com/thegreatbey/yvdb/blob/main/LICENSE)
 
-Small, educational vector database: single-node, **in-memory store** with **disk durability**, **IVF bucket search**, and a **TOON** query response format for LLM-friendly output.
+Small, educational vector database: single-node, **in-memory store** with **disk durability**, **IVF bucket search**, and a **TOON** query response format for LLM-friendly output. yvdb is a similarity-first vector DB by default. Energy ranking is optional per query.
 
 ## What is in this version
 
@@ -16,6 +16,7 @@ Small, educational vector database: single-node, **in-memory store** with **disk
 | **IVF index** | K-means centroids + buckets in `src/store/mod.rs` (`IVF_NUM_BUCKETS`, currently **4**); large collections search 1..N nearest buckets per query via `probe_buckets`. |
 | **REST API (Axum)** | Three flat POST routes (see below). |
 | **TOON export** | `POST /vectors/query` returns plain text using a TOON-style layout (see below). |
+| **Energy ranking** | Optional `"mode":"energy"` re-ranks by lowest hand-built energy (`energy_sim` + metadata penalties). |
 
 ## What is TOON (Token-Oriented Object Notation)?
 
@@ -160,7 +161,7 @@ Vector length must match the collection dimension (4 here) or the server returns
 
 ### 3) Query → TOON
 
-For **`probe_buckets`** (IVF search width), see [POST `/vectors/query`](#post-vectorsquery) below.
+For **`probe_buckets`** (IVF search width) and **`mode":"energy"`**, see [POST `/vectors/query`](#post-vectorsquery) below.
 
 JSON:
 
@@ -339,12 +340,149 @@ fields: id, score, metadata
 item_abc, 1.000, {"category":"sports"}
 ```
 
+#### Energy mode (hand-built based on Yann LeCun ideas)
+
+Default ranking stays **similarity** (omit `mode` or `"mode":"similarity"`). For **energy** ranking (**lower total energy is better**), send the same **`POST /vectors/query`** JSON body as a normal query, plus **`"mode":"energy"`** and optional **`energy_rules`**.
+
+`energy_rules` compare against each record's **`metadata`** object from **`POST /vectors/insert`** (keys such as `category` must exist on stored rows for require/avoid/coherence to bite). Omit `energy_rules` entirely and the server still runs energy mode with default penalties and greedy set search on **`energy_sim`** only.
+
+Energy mode builds a **set of k results** as a configuration (LeCun-style: low energy = good). Implementation lives in `src/energy/mod.rs` (`pair_energy`, `greedy_energy_select`, `full_energy_select`).
+
+##### Greedy set selection vs full set optimization
+
+| | **Greedy (default, v0.2.0+)** | **Full (`"set_search":"full"`, v0.2.0)** |
+|--|-------------------------------|------------------------------------------|
+| **Idea** | Pick results **one at a time**; each step adds the row with lowest **marginal** energy given what is already picked | Score **every k-subset** and return the bundle with lowest **total** set energy |
+| **Speed** | Fast — about **k** passes over the shortlist | Slow — combinations grow quickly as pool size and `k` increase |
+| **Optimality** | Heuristic; a great first pick can block a cheaper bundle later | Best bundle for the defined set energy, when the pool is small enough to enumerate |
+| **Teaching fit** | Default for this educational crate | Opt-in on small pools |
+
+**Greedy flow (k = 2 example):**
+
+```text
+pool scored with energy_sim + energy_meta
+step 1 → pick lowest pair energy alone                    → row A
+step 2 → pick lowest (pair energy + coherence vs {A})     → row C (skip B if same category as A and coherence is costly)
+return {A, C}
+```
+
+**Full optimization** compares whole bundles such as `{A,B}` vs `{A,C}` vs `{B,C}` and takes the minimum **set** energy. Send `"set_search":"full"` on `energy_rules`. Omit it, or send `"greedy"`, and the server keeps the step-by-step picker.
+
+Full search runs only when the number of k-subsets is at most **10,000** (`FULL_SET_SEARCH_MAX_COMBINATIONS` in `src/energy/mod.rs`). A larger shortlist uses **greedy** for that query so the request stays short. Returned full-search rows are ordered by pair energy (`energy_sim + energy_meta`), then `id`. Coherence is charged in that same order.
+
+**How to use** — minimal energy (no `energy_rules`):
+
+```json
+{"collection":"demo2","vector":[0.15,0.22,0.34,0.89],"k":3,"mode":"energy"}
+```
+
+**How to use** — IVF width plus energy (large collections only; `probe_buckets` is ignored when ≤ 32 vectors):
+
+```json
+{"collection":"demo2","vector":[0.15,0.22,0.34,0.89],"k":3,"probe_buckets":2,"mode":"energy"}
+```
+
+**How to use** — full `energy_rules` (contrast, set coherence, explicit set search):
+
+```json
+{
+  "collection": "demo2",
+  "vector": [0.15, 0.22, 0.34, 0.89],
+  "k": 3,
+  "mode": "energy",
+  "energy_rules": {
+    "set_search": "greedy",
+    "require_metadata": { "category": "sports" },
+    "avoid_metadata": { "status": "archived" },
+    "unique_metadata_keys": ["category"],
+    "penalty_per_violation": 5.0,
+    "penalty_per_coherence_violation": 10.0
+  }
+}
+```
+
+To try exhaustive k-subset picking on a small shortlist, set **`"set_search":"full"`** inside `energy_rules` (same object as above).
+
+| Field | Role |
+|-------|------|
+| `require_metadata` | Pair term: penalty when a required key is missing or unequal |
+| `avoid_metadata` | Contrast term: penalty when a key equals a value you want to avoid |
+| `unique_metadata_keys` | Set term: penalty when two picked rows share the same value for that key |
+| `penalty_per_violation` | Weight for each require/avoid hit on a row |
+| `penalty_per_coherence_violation` | Weight for each duplicate metadata value in the result set |
+| `set_search` | `"greedy"` (default) or `"full"` (every k-subset, up to 10,000 combinations) |
+
+PowerShell:
+
+```powershell
+$body = @{
+  collection = "demo2"
+  vector = @(0.15, 0.22, 0.34, 0.89)
+  k = 3
+  mode = "energy"
+  energy_rules = @{
+    set_search = "greedy"
+    require_metadata = @{ category = "sports" }
+    avoid_metadata = @{ status = "archived" }
+    unique_metadata_keys = @("category")
+    penalty_per_violation = 5.0
+    penalty_per_coherence_violation = 10.0
+  }
+} | ConvertTo-Json -Compress -Depth 5
+(Invoke-WebRequest -Uri "http://localhost:8080/vectors/query" -Method POST -ContentType "application/json" -Body $body -UseBasicParsing).Content
+```
+
+PowerShell (`set_search` full on a tiny pool):
+
+```powershell
+$body = @{
+  collection = "demo2"
+  vector = @(0.15, 0.22, 0.34, 0.89)
+  k = 3
+  mode = "energy"
+  energy_rules = @{ set_search = "full" }
+} | ConvertTo-Json -Compress -Depth 5
+(Invoke-WebRequest -Uri "http://localhost:8080/vectors/query" -Method POST -ContentType "application/json" -Body $body -UseBasicParsing).Content
+```
+
+**How to use** — response TOON (`text/plain`). Header includes `mode: energy` and columns: `id`, `energy`, `energy_sim`, `energy_meta`, `energy_coherence`, `score`, `metadata`:
+
+```text
+[yvdb_query_results]
+mode: energy
+fields: id, energy, energy_sim, energy_meta, energy_coherence, score, metadata
+---
+item_abc, 0.120, 0.120, 0.000, 0.000, 0.880, {"category":"sports","status":"live"}
+item_xyz, 0.550, 0.250, 0.000, 0.000, 0.750, {"category":"news","status":"live"}
+```
+
+(Example numeric values above are illustrative; your server fills them from real vectors and metadata.)
+
+When IVF uses `probe_buckets` greater than `1`, an energy response may also include `probes: N` before `fields:` (same as similarity mode).
+
+Total energy per picked row:
+
+```text
+energy = energy_sim + energy_meta + energy_coherence
+```
+
+- **energy_sim** — from the collection metric (cosine: `1 - similarity`; L2: distance).
+- **energy_meta** — `penalty_per_violation` × (`require_metadata` misses + `avoid_metadata` hits).
+- **energy_coherence** — `penalty_per_coherence_violation` × duplicate values for `unique_metadata_keys` already present in the picked set.
+
+IVF / `probe_buckets` choose **which vectors get scored**; greedy set selection chooses **which k form a low-energy configuration**. The `score` column remains the similarity readout (larger is better) for debugging.
+
+
 #### Behavior notes
 
 - **≤ 32 vectors:** flat full scan; `probe_buckets` is ignored and no `probes:` line appears.
 - **Invalid `probe_buckets`:** `0` or greater than `IVF_NUM_BUCKETS` returns `400` with `invalid probe_buckets`.
 - **Duplicates:** the same `id` in two buckets is scored once.
-- **Ties:** equal scores sort by `id` ascending (stable ordering).
+- **Ties (similarity):** equal `score` values sort by `id` ascending.
+- **Energy set search:** omitted `set_search` is greedy. `"full"` enumerates k-subsets up to 10,000 combinations, then uses greedy; see [Greedy set selection vs full set optimization](#greedy-set-selection-vs-full-set-optimization) above.
+- **Energy ties:** equal marginal totals break by `id` ascending.
+- **Energy default:** omitted `energy_rules` still uses greedy selection on `energy_sim` only (default penalties **5.0** when you do send `energy_rules` without penalty fields).
+- **Invalid energy penalties:** `penalty_per_violation` or `penalty_per_coherence_violation` less than **0** returns `400` JSON (`bad_request`) with a short message; errors are **not** TOON.
 - **No auto-expand:** the server does not automatically increase `probe_buckets` when results are empty; the client must send a higher value.
 
 ### GET view routes
@@ -353,7 +491,7 @@ item_abc, 1.000, {"category":"sports"}
 |------|----------|
 | `GET /` | JSON map of endpoint paths |
 | `GET /healthz` | `{"status":"ok","uptime_secs":...,"collections":[...]}` |
-| `GET /version` | `{"name":"yvdb","version":"0.1.5"}` |
+| `GET /version` | `{"name":"yvdb","version":"0.2.0"}` |
 
 PowerShell:
 
@@ -427,9 +565,18 @@ Avoid `curl.exe -d "{\"name\":...}"` in PowerShell without `--%`; inner quotes a
 
 ## Scoring
 
+**Similarity mode (default)**
+
 - `score` is larger-is-better.
 - **cosine:** similarity in roughly `[-1, 1]` (1.0 = same direction).
 - **l2:** `score = -distance` (closer vectors score higher).
+
+**Energy mode** (`"mode":"energy"`)
+
+- `energy` is **lower-is-better** (LeCun-style: low energy = good match).
+- `energy_sim` + `energy_meta` + `energy_coherence` sum to `energy`; see [Energy mode](#energy-mode-hand-built-based-on-yann-lecun-ideas) under `POST /vectors/query`.
+- `energy_rules.set_search` is `greedy` or `full`. `full` enumerates k-subsets up to 10,000 combinations.
+- TOON still includes `score` (similarity readout, larger-is-better) beside energy columns for debugging.
 
 `k == 0` is rejected. `k` greater than the number of records returns all available matches.
 
@@ -456,5 +603,10 @@ Avoid `curl.exe -d "{\"name\":...}"` in PowerShell without `--%`; inner quotes a
 ## Notes
 
 - Educational project: not a distributed production database.
-- Old nested routes (`/collections/{name}/upsert`, etc.) and the adaptive **heartbeat** (`min_score` relaxation) were removed in v0.1.2. Query-side **`probe_buckets`** is the replacement idea: widen IVF search to more buckets instead of relaxing a score cutoff.
+- Old nested routes (`/collections/{name}/upsert`, etc.) and the adaptive **heartbeat** (`min_score` relaxation) were removed in v0.1.2. Query-side **`probe_buckets`** widens IVF search; **`mode":"energy"`** (v0.2.0) adds hand-built energy ranking with contrast (`avoid_metadata`), set coherence (`unique_metadata_keys`), and **`set_search`** (`greedy` or `full`).
 - IVF builds lazily after a collection has more than 32 vectors with **`IVF_NUM_BUCKETS`** buckets (currently **4** in `src/store/mod.rs`); smaller collections use flat search.
+
+## TOON and JSON usage
+- We send JSON on POST routes (/collection/create, /vectors/insert, /vectors/query), including mode and energy_rules.
+- Output/answers are in TOON format to save tokens. POST /vectors/query answers in TOON (text/plain), not a JSON array of hits.
+- Errors (bad dimension, invalid probe_buckets, bad energy penalties) come back as JSON, not TOON.

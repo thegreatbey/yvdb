@@ -6,7 +6,10 @@ use std::{
 
 use serde_json::Value;
 
-use crate::api::types::{Record, ScoredPoint};
+use crate::{
+    api::types::{EnergyRules, Record, ScoredPoint, SetSearch},
+    energy,
+};
 
 #[derive(Debug, Clone)]
 pub enum Metric {
@@ -176,7 +179,9 @@ impl Store {
         query: &[f32],
         k: usize,
         probe_buckets: usize,
+        energy_rules: Option<&EnergyRules>,
     ) -> Result<(Vec<ScoredPoint>, usize), String> {
+        let energy_mode = energy_rules.is_some();
         let guard = self.collections.read().unwrap();
         let c = guard
             .get(name)
@@ -191,7 +196,7 @@ impl Store {
                         .min(ivf.centroids.len())
                         .min(IVF_NUM_BUCKETS);
                     let bucket_ids = closest_n_centroids(query, &ivf.centroids, probe_n);
-                    let mut scored: Vec<(f32, Record)> = Vec::new();
+                    let mut results: Vec<ScoredPoint> = Vec::new();
                     let mut seen_ids: HashSet<String> = HashSet::new();
                     for bid in bucket_ids {
                         if let Some(bucket) = ivf.buckets.get(&bid) {
@@ -199,67 +204,37 @@ impl Store {
                                 if !seen_ids.insert(rec.id.clone()) {
                                     continue;
                                 }
-                                let score = match c.metric {
-                                    Metric::Cosine => cosine_similarity(query, &rec.vector),
-                                    Metric::L2 => -l2_distance(query, &rec.vector),
-                                };
-                                scored.push((score, rec.clone()));
+                                results.push(scored_point_from_record(
+                                    query,
+                                    &c.metric,
+                                    rec.clone(),
+                                    energy_rules,
+                                ));
                             }
                         }
                     }
-                    /*sort by score descending because the higher the score, the more similar the vector is to the query
-                    so we want to get the highest scoring vectors first*/
-                    scored.sort_by(|a, b| {
-                        match b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal) {
-                            std::cmp::Ordering::Equal => a.1.id.cmp(&b.1.id),
-                            other => other,
-                        }
-                    });
-                    let take = k.min(scored.len());
-                    let mut results = Vec::with_capacity(take);
-                    for (score, rec) in scored.into_iter().take(take) {
-                        results.push(ScoredPoint {
-                            id: rec.id,
-                            score,
-                            metadata: rec.metadata,
-                        });
-                    }
+                    results = finalize_energy_or_similarity(results, energy_mode, k, energy_rules);
                     return Ok((results, probe_n));
                 }
             }
         }
 
-        //fallback flat search (also used to build ivf lazily)
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(c.ids.len());
-        for (idx, v) in c.vectors.iter().enumerate() {
-            let score = match c.metric {
-                Metric::Cosine => cosine_similarity(query, v),
-                Metric::L2 => -l2_distance(query, v),
-            };
-            scored.push((idx, score));
-        }
-        /*
-        Implemented tie-breaker: if the scores are equal, sort by id ascending
-        This is a stable sort, so the order of equal scores is guaranteed to be consistent.
-        This is important for the API contract, which guarantees that the order of the results is consistent.
-        If the scores are not equal, the order of the results is guaranteed to be descending by score.
-        */
-        scored.sort_by(
-            |a, b| match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => c.ids[a.0].cmp(&c.ids[b.0]),
-                other => other,
-            },
-        );
-        let take = k.min(scored.len());
-
-        let mut results = Vec::with_capacity(take);
-        for (idx, score) in scored.into_iter().take(take) {
-            results.push(ScoredPoint {
+        //fallback flat search
+        let mut results: Vec<ScoredPoint> = Vec::with_capacity(c.ids.len());
+        for idx in 0..c.ids.len() {
+            let rec = Record {
                 id: c.ids[idx].clone(),
-                score,
+                vector: c.vectors[idx].clone(),
                 metadata: c.metadata[idx].clone(),
-            });
+            };
+            results.push(scored_point_from_record(
+                query,
+                &c.metric,
+                rec,
+                energy_rules,
+            ));
         }
+        results = finalize_energy_or_similarity(results, energy_mode, k, energy_rules);
         Ok((results, 0))
     }
 
@@ -295,8 +270,89 @@ pub struct CollectionExport {
     pub records: Vec<Record>,
 }
 
+fn scored_point_from_record(
+    query: &[f32],
+    metric: &Metric,
+    rec: Record,
+    energy_rules: Option<&EnergyRules>,
+) -> ScoredPoint {
+    let score = match metric {
+        Metric::Cosine => cosine_similarity(query, &rec.vector),
+        Metric::L2 => -l2_distance(query, &rec.vector),
+    };
+    if let Some(rules) = energy_rules {
+        let (energy, energy_sim, energy_meta) =
+            energy::pair_energy(query, &rec, metric, rules);
+        ScoredPoint {
+            id: rec.id,
+            score,
+            energy: Some(energy),
+            energy_sim: Some(energy_sim),
+            energy_meta: Some(energy_meta),
+            energy_coherence: None,
+            metadata: rec.metadata,
+        }
+    } else {
+        ScoredPoint {
+            id: rec.id,
+            score,
+            energy: None,
+            energy_sim: None,
+            energy_meta: None,
+            energy_coherence: None,
+            metadata: rec.metadata,
+        }
+    }
+}
+
+//energy mode reads set_search; similarity mode sorts by score and truncates
+fn finalize_energy_or_similarity(
+    mut results: Vec<ScoredPoint>,
+    energy_mode: bool,
+    k: usize,
+    energy_rules: Option<&EnergyRules>,
+) -> Vec<ScoredPoint> {
+    if energy_mode {
+        if let Some(rules) = energy_rules {
+            return match rules.set_search {
+                SetSearch::Greedy => energy::greedy_energy_select(results, k, rules),
+                SetSearch::Full => energy::full_energy_select(results, k, rules),
+            };
+        }
+    }
+    sort_scored_points(&mut results, energy_mode);
+    let take = k.min(results.len());
+    results.truncate(take);
+    results
+}
+
+//similarity mode sorts high-to-low score; energy mode sorts low-to-high total energy
+fn sort_scored_points(results: &mut [ScoredPoint], energy_mode: bool) {
+    if energy_mode {
+        results.sort_by(|a, b| {
+            let ae = a.energy.unwrap_or(f32::MAX);
+            let be = b.energy.unwrap_or(f32::MAX);
+            match ae.partial_cmp(&be).unwrap_or(std::cmp::Ordering::Equal) {
+                std::cmp::Ordering::Equal => a.id.cmp(&b.id),
+                other => other,
+            }
+        });
+    } else {
+        results.sort_by(|a, b| {
+            match b
+                .score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+            {
+                std::cmp::Ordering::Equal => a.id.cmp(&b.id),
+                other => other,
+            }
+        });
+    }
+}
+
 //dot product based similarity that stays simple for the first version
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     //lengths must match or we would panic on b[i]; skip bad rows instead of crashing the server
     if a.len() != b.len() {
         return f32::NEG_INFINITY;
@@ -313,7 +369,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / denom
 }
 
-fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return f32::MAX;
     }
@@ -472,7 +528,8 @@ mod tests {
             },
         );
 
-        let (results, probes_used) = store.top_k("demo", &[0.9, 0.1, 0.0], 2, 1).unwrap();
+        let (results, probes_used) =
+            store.top_k("demo", &[0.9, 0.1, 0.0], 2, 1, None).unwrap();
         assert_eq!(probes_used, 0);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "a");
@@ -535,11 +592,50 @@ mod tests {
             },
         );
 
-        let (results, _) = store.top_k("demo", &[1.0, 0.0], 2, 1).unwrap();
+        let (results, _) = store.top_k("demo", &[1.0, 0.0], 2, 1, None).unwrap();
         assert_eq!(results.len(), 2);
         //stable ordering on ties should use id ascending
         assert_eq!(results[0].id, "a");
         assert_eq!(results[1].id, "b");
+    }
+
+    #[test]
+    fn energy_mode_prefers_metadata_match() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::api::types::EnergyRules;
+
+        let store = Store::new();
+        store.ensure_collection("demo", 2, Metric::Cosine);
+        store.upsert(
+            "demo",
+            Record {
+                id: "close_wrong_meta".into(),
+                vector: vec![1.0, 0.0],
+                metadata: Some(json!({"category":"news"})),
+            },
+        );
+        store.upsert(
+            "demo",
+            Record {
+                id: "far_right_meta".into(),
+                vector: vec![0.7, 0.7],
+                metadata: Some(json!({"category":"sports"})),
+            },
+        );
+        let rules = EnergyRules {
+            require_metadata: HashMap::from([("category".to_string(), json!("sports"))]),
+            penalty_per_violation: 10.0,
+            ..EnergyRules::default()
+        };
+        let (results, _) = store
+            .top_k("demo", &[1.0, 0.0], 1, 1, Some(&rules))
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "far_right_meta");
+        assert!(results[0].energy.is_some());
     }
 
     #[test]
